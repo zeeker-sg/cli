@@ -9,7 +9,7 @@ authors = [{name = "Ang Hou Fu", email = "houfu@outlook.sg"}]
 keywords = ["zeeker", "utilities", "data-processing"]
 
 dependencies = [
-    "httpx>=0.27.0",
+    "httpx>=0.29.0",
     "tenacity>=9.2.1",
 ]
 
