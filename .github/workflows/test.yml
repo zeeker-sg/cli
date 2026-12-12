@@ -1,6 +1,11 @@
 name: Test Workspace
 
-on: [push, pull_request]
+on:
+  pull_request:
+  push:
+    branches: [main]
+  # Reused by publish-zeeker.yml so nothing reaches PyPI untested.
+  workflow_call:
 
 permissions:
   contents: read
@@ -8,32 +13,32 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       matrix:
         python-version: ["3.12"]
+    env:
+      # uv provides the interpreter, pinned by the matrix rather than
+      # taken from the runner image.
+      UV_PYTHON: ${{ matrix.python-version }}
     steps:
-    - uses: actions/checkout@v4
-
-    - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v5
-      with:
-        python-version: ${{ matrix.python-version }}
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v3
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
+        version: "0.11.14"
         enable-cache: true
-        cache-dependency-glob: "**/pyproject.toml"
+        cache-dependency-glob: "uv.lock"
+
+    - name: Verify the committed lockfile satisfies pyproject.toml
+      run: uv lock --locked
 
     - name: Install workspace dependencies
-      run: |
-        uv sync
+      run: uv sync --locked
 
     - name: Run tests
-      run: |
-        uv run pytest
+      run: uv run pytest
 
     - name: Run linting (black)
-      run: |
-        uv run black --check .
-
+      run: uv run black --check .

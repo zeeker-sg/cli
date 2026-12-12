@@ -17,6 +17,7 @@ from ..schema import SchemaManager
 from ..types import (
     BuildReport,
     ResourceOutcome,
+    Skip,
     ValidationResult,
     ZeekerProject,
     ZeekerSchemaConflictError,
@@ -92,10 +93,12 @@ class DatabaseBuilder:
                 result.errors.extend(sync_result.errors)
                 # Don't fail build if S3 sync fails - just warn
                 result.warnings.append("S3 sync failed but continuing with local build")
+                report.build_warnings.append("S3 sync failed but continuing with local build")
             else:
                 result.info.extend(sync_result.info)
             if sync_result.warnings:
                 result.warnings.extend(sync_result.warnings)
+                report.build_warnings.extend(sync_result.warnings)
 
         # Open existing database or create new one using sqlite-utils
         # Don't delete existing database - let resources check existing data for duplicates
@@ -115,6 +118,7 @@ class DatabaseBuilder:
             if max_parallel > 1 and len(resources_to_build) > 1:
                 prewarm_warnings = self._prewarm_fetches(db, resources_to_build, max_parallel)
                 result.warnings.extend(prewarm_warnings)
+                report.build_warnings.extend(prewarm_warnings)
 
             # Process each specified resource
             for resource_name in resources_to_build:
@@ -129,6 +133,10 @@ class DatabaseBuilder:
 
                 outcome = self._build_resource_outcome(resource_name, resource_result, duration)
 
+                # Per-resource warnings surface both in the text stream and
+                # in the machine-readable outcome.
+                result.warnings.extend(resource_result.warnings)
+
                 if not resource_result.is_valid:
                     result.errors.extend(resource_result.errors)
                     result.tracebacks.extend(resource_result.tracebacks)
@@ -136,28 +144,70 @@ class DatabaseBuilder:
                 else:
                     result.info.extend(resource_result.info)
 
-                    # Process fragments if enabled (main must have succeeded)
-                    if outcome.status == "success":
-                        resource_config = self.project.resources.get(resource_name, {})
-                        if resource_config.get("fragments", False):
-                            fragments_result = self._process_fragments_for_resource(
-                                db, resource_name
+                    # Process fragments if enabled. By default fragments run
+                    # only when the main phase inserted rows ("success").
+                    # Resources that opt in via `fragments_on_skip = true` in
+                    # zeeker.toml also run the fragments phase when fetch_data
+                    # returned no new rows ("skipped") — enrichment-style
+                    # resources need this on steady-state builds.
+                    resource_config = self.project.resources.get(resource_name, {})
+                    fragments_enabled = resource_config.get("fragments", False)
+                    run_fragments = fragments_enabled and (
+                        outcome.status == "success"
+                        or (
+                            outcome.status == "skipped"
+                            and resource_config.get("fragments_on_skip", False)
+                        )
+                    )
+                    if run_fragments:
+                        # Reuse the module and raw fetch_data() output from
+                        # the main phase — fetch_data must run once per build.
+                        main_data_context = resource_result.raw_data
+                        if outcome.status == "skipped" and main_data_context is None:
+                            main_data_context = []
+                        fragments_result = self._process_fragments_for_resource(
+                            db,
+                            resource_name,
+                            module=resource_result.module,
+                            main_data_context=main_data_context,
+                        )
+                        if not fragments_result.is_valid:
+                            result.errors.extend(fragments_result.errors)
+                            result.tracebacks.extend(fragments_result.tracebacks)
+                            result.is_valid = False
+                            outcome.status = "failed"
+                            outcome.error_message = (
+                                fragments_result.errors[0]
+                                if fragments_result.errors
+                                else "fragments processing failed"
                             )
-                            if not fragments_result.is_valid:
-                                result.errors.extend(fragments_result.errors)
-                                result.tracebacks.extend(fragments_result.tracebacks)
-                                result.is_valid = False
-                                outcome.status = "failed"
-                                outcome.error_message = (
-                                    fragments_result.errors[0]
-                                    if fragments_result.errors
-                                    else "fragments processing failed"
+                            if fragments_result.tracebacks:
+                                outcome.traceback = fragments_result.tracebacks[0]
+                        else:
+                            result.info.extend(fragments_result.info)
+                            outcome.fragments_records = fragments_result.records
+                        if fragments_result.warnings:
+                            result.warnings.extend(fragments_result.warnings)
+                            outcome.warnings.extend(fragments_result.warnings)
+
+                        # Resource code that runs during the fragments phase
+                        # (fetch_fragments_data / transform_fragments_data)
+                        # may set fresh __zeeker_report__ counters after the
+                        # processor's first read — consume again and merge
+                        # into the outcome so that work isn't dropped.
+                        if resource_result.module is not None:
+                            post_report = ValidationResult(is_valid=True)
+                            self.processor._consume_zeeker_report(
+                                resource_result.module, post_report
+                            )
+                            for key, value in post_report.extra_counts.items():
+                                outcome.extra_counts[key] = outcome.extra_counts.get(key, 0) + value
+                            if post_report.notes:
+                                outcome.notes = (
+                                    f"{outcome.notes}; {post_report.notes}"
+                                    if outcome.notes
+                                    else post_report.notes
                                 )
-                                if fragments_result.tracebacks:
-                                    outcome.traceback = fragments_result.tracebacks[0]
-                            else:
-                                result.info.extend(fragments_result.info)
-                                outcome.fragments_records = fragments_result.records
 
                 report.resources.append(outcome)
                 if progress_callback:
@@ -176,6 +226,7 @@ class DatabaseBuilder:
                     result.info.extend(fts_result.info)
                     if fts_result.warnings:
                         result.warnings.extend(fts_result.warnings)
+                        report.build_warnings.extend(fts_result.warnings)
             elif result.is_valid and not setup_fts:
                 result.info.append("Skipped FTS setup (use --setup-fts flag to enable)")
 
@@ -187,8 +238,10 @@ class DatabaseBuilder:
             report.fatal_error = msg
 
         finally:
-            # Prevent stale pre-warmed data from leaking into a reused builder.
-            self.processor.async_executor.clear_prewarmed()
+            # Prevent per-build state (pre-warmed fetches, fetch cache,
+            # loaded resource modules, sibling helper modules in
+            # sys.modules) from leaking into a later build in this process.
+            self.processor.clear_build_caches()
 
         report.total_duration_s = time.perf_counter() - build_started
         return result
@@ -197,7 +250,11 @@ class DatabaseBuilder:
     def _build_resource_outcome(
         resource_name: str, resource_result: ValidationResult, duration_s: float
     ) -> ResourceOutcome:
-        """Construct a ResourceOutcome from a per-resource ValidationResult."""
+        """Construct a ResourceOutcome from a per-resource ValidationResult.
+
+        Skip detection is driven by the typed ``ValidationResult.skipped``
+        flag set by the processor — never by string-matching info messages.
+        """
         if not resource_result.is_valid:
             return ResourceOutcome(
                 name=resource_name,
@@ -207,14 +264,22 @@ class DatabaseBuilder:
                     resource_result.errors[0] if resource_result.errors else "unknown error"
                 ),
                 traceback=(resource_result.tracebacks[0] if resource_result.tracebacks else None),
+                warnings=list(resource_result.warnings),
+                extra_counts=dict(resource_result.extra_counts),
+                notes=resource_result.notes,
             )
 
-        is_skipped = any("No data returned" in msg for msg in resource_result.info)
+        is_skipped = resource_result.skipped
         return ResourceOutcome(
             name=resource_name,
             status="skipped" if is_skipped else "success",
             records=resource_result.records or 0,
             duration_s=duration_s,
+            skip_reason=resource_result.skip_reason if is_skipped else None,
+            skip_kind=resource_result.skip_kind if is_skipped else None,
+            warnings=list(resource_result.warnings),
+            extra_counts=dict(resource_result.extra_counts),
+            notes=resource_result.notes,
         )
 
     def _process_resource_with_schema_check(
@@ -240,6 +305,9 @@ class DatabaseBuilder:
             return module_result
 
         module = module_result.data
+        # Thread the loaded module through to the caller so the fragments
+        # phase can reuse it instead of re-importing the resource file.
+        result.module = module
 
         try:
             # Get the fetch_data function
@@ -266,6 +334,12 @@ class DatabaseBuilder:
                             db, resource_name, sample_data, module
                         )
                         result.info.extend(schema_result.info)
+                except Skip:
+                    # The resource declared a skip during the sample fetch.
+                    # Not a schema-check error and must not fail the build —
+                    # the main phase below re-observes the (cached) Skip and
+                    # records the proper skipped outcome.
+                    pass
                 except Exception as e:
                     if isinstance(e, ZeekerSchemaConflictError):
                         raise
@@ -279,6 +353,14 @@ class DatabaseBuilder:
 
             # Process the resource (pass pre-loaded module to avoid redundant load)
             resource_result = self.processor.process_resource(db, resource_name, module)
+            result.warnings.extend(resource_result.warnings)
+            # Thread the typed status contract through: skip flag/reason/kind
+            # and any __zeeker_report__ counters from the processor.
+            result.skipped = resource_result.skipped
+            result.skip_reason = resource_result.skip_reason
+            result.skip_kind = resource_result.skip_kind
+            result.extra_counts = resource_result.extra_counts
+            result.notes = resource_result.notes
             if not resource_result.is_valid:
                 result.errors.extend(resource_result.errors)
                 result.tracebacks.extend(resource_result.tracebacks)
@@ -286,12 +368,24 @@ class DatabaseBuilder:
             else:
                 result.info.extend(resource_result.info)
                 result.records = resource_result.records
+                # Thread the raw fetch_data() output through for the
+                # fragments phase (main_data_context).
+                result.raw_data = resource_result.raw_data
 
-                # Update resource timestamps
-                duration_ms = int((time.time() - start_time) * 1000)
-                self.schema_manager.update_resource_timestamps(
-                    db, resource_name, build_id, duration_ms
+                # Update resource timestamps — but only when the source was
+                # actually checked (success or an up_to_date skip). A skip
+                # with kind "blocked" or "disabled" means "I could not even
+                # look"; advancing _zeeker_updates.last_updated would make
+                # time-based incremental resources permanently miss anything
+                # published while the source was unreachable/disabled.
+                source_was_checked = not (
+                    resource_result.skipped and resource_result.skip_kind in ("blocked", "disabled")
                 )
+                if source_was_checked:
+                    duration_ms = int((time.time() - start_time) * 1000)
+                    self.schema_manager.update_resource_timestamps(
+                        db, resource_name, build_id, duration_ms
+                    )
 
         except ZeekerSchemaConflictError as e:
             result.is_valid = False
@@ -305,25 +399,39 @@ class DatabaseBuilder:
         return result
 
     def _process_fragments_for_resource(
-        self, db: sqlite_utils.Database, resource_name: str
+        self,
+        db: sqlite_utils.Database,
+        resource_name: str,
+        module=None,
+        main_data_context: list | None = None,
     ) -> ValidationResult:
         """Process fragments data for a fragments-enabled resource.
 
         Args:
             db: sqlite-utils Database instance
             resource_name: Name of the resource
+            module: Already-loaded resource module from the main phase. When
+                provided, the module is NOT re-imported (resources may rely on
+                module-level state surviving from fetch_data). When None
+                (legacy callers), the module is loaded from disk.
+            main_data_context: Raw fetch_data() output from the main phase,
+                passed to fetch_fragments_data as context. An empty list is a
+                valid context (steady-state build with fragments_on_skip).
+                When None (legacy callers), fetch_data is re-invoked to build
+                the context — the old, duplicate-fetch behavior.
 
         Returns:
             ValidationResult with fragments processing results
         """
         result = ValidationResult(is_valid=True)
 
-        # Load resource module
-        module_result = self.processor._load_resource_module(resource_name)
-        if not module_result.is_valid:
-            return module_result
-
-        module = module_result.data
+        # Reuse the module from the main phase when provided; only load from
+        # disk for legacy callers that don't thread it through.
+        if module is None:
+            module_result = self.processor._load_resource_module(resource_name)
+            if not module_result.is_valid:
+                return module_result
+            module = module_result.data
 
         # Check if fragments function exists
         if not hasattr(module, "fetch_fragments_data"):
@@ -334,22 +442,27 @@ class DatabaseBuilder:
             )
             return result
 
-        # Get raw data from fetch_data for fragments context
-        main_data_context = None
-        try:
-            fetch_data = getattr(module, "fetch_data")
-            existing_table = db[resource_name] if db[resource_name].exists() else None
-            main_data_context = self.processor.async_executor.call_fetch_data(
-                fetch_data, existing_table, resource_name=resource_name
-            )
-        except Exception as e:
-            # If we can't get context, fragments will work without it — but
-            # surface the reason rather than swallowing the exception silently.
-            result.warnings.append(
-                f"Fragments context fetch failed for '{resource_name}' "
-                f"(fragments will run without main-data context): {e}"
-            )
-            main_data_context = None
+        # Build main_data_context only when the caller didn't thread it
+        # through from the main phase (legacy behavior: re-run fetch_data).
+        if main_data_context is None:
+            try:
+                fetch_data = getattr(module, "fetch_data")
+                existing_table = db[resource_name] if db[resource_name].exists() else None
+                main_data_context = self.processor.async_executor.call_fetch_data(
+                    fetch_data, existing_table, resource_name=resource_name
+                )
+            except Skip:
+                # Resource declared a skip — same context shape as a
+                # returned-[] skip with fragments_on_skip.
+                main_data_context = []
+            except Exception as e:
+                # If we can't get context, fragments will work without it — but
+                # surface the reason rather than swallowing the exception silently.
+                result.warnings.append(
+                    f"Fragments context fetch failed for '{resource_name}' "
+                    f"(fragments will run without main-data context): {e}"
+                )
+                main_data_context = None
 
         # Process fragments
         fragments_result = self.processor.process_fragments_data(
@@ -414,6 +527,12 @@ class DatabaseBuilder:
 
         results = asyncio.run(run_all())
         for name, data, err in results:
+            if isinstance(err, Skip):
+                # Not a failure: the resource declared a skip. Pre-warm the
+                # Skip itself so the sequential loop observes the same
+                # outcome without re-running fetch_data().
+                self.processor.async_executor.set_prewarmed(name, err)
+                continue
             if err is not None:
                 warnings.append(
                     f"Parallel pre-fetch failed for '{name}' "

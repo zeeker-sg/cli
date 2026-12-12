@@ -11,6 +11,8 @@ from typing import Any, Callable, Dict, List, Optional
 
 from sqlite_utils.db import Table
 
+from ..types import Skip
+
 
 class AsyncExecutor:
     """Handles execution of both sync and async resource functions."""
@@ -31,14 +33,19 @@ class AsyncExecutor:
         # fragments-context without re-running the user's fetch_data().
         self._prewarmed: Dict[str, List[Dict[str, Any]]] = {}
 
-    def set_prewarmed(self, resource_name: str, data: List[Dict[str, Any]]) -> None:
+    def set_prewarmed(self, resource_name: str, data: "List[Dict[str, Any]] | Skip") -> None:
         """Register a fetch result to be returned by subsequent ``call_fetch_data``
-        calls for ``resource_name`` within this build."""
+        calls for ``resource_name`` within this build. A ``Skip`` instance may
+        be registered instead of data; it is re-raised on each call."""
         self._prewarmed[resource_name] = data
 
     def clear_prewarmed(self) -> None:
         """Drop all pre-warmed overrides. Call between builds."""
         self._prewarmed.clear()
+
+    def clear_fetch_cache(self) -> None:
+        """Drop all cached fetch_data results. Call between builds."""
+        self._fetch_cache.clear()
 
     def call_fetch_data(
         self, fetch_data_func: Callable, existing_table: Optional[Table], resource_name: str = None
@@ -53,9 +60,14 @@ class AsyncExecutor:
         Returns:
             List[Dict[str, Any]]: The data returned by fetch_data
         """
-        # Serve from the parallel pre-warm override if present.
+        # Serve from the parallel pre-warm override if present. A pre-warmed
+        # Skip is re-raised so the sequential loop observes the same outcome
+        # without re-running the user's fetch_data().
         if resource_name and resource_name in self._prewarmed:
-            return self._prewarmed[resource_name]
+            prewarmed = self._prewarmed[resource_name]
+            if isinstance(prewarmed, Skip):
+                raise prewarmed
+            return prewarmed
 
         # Check cache if resource_name is provided and caching is enabled.
         cache_key = (
@@ -64,13 +76,24 @@ class AsyncExecutor:
             else None
         )
         if cache_key and cache_key in self._fetch_cache:
-            return self._fetch_cache[cache_key]
+            cached = self._fetch_cache[cache_key]
+            if isinstance(cached, Skip):
+                raise cached
+            return cached
 
-        # Execute the function
-        if inspect.iscoroutinefunction(fetch_data_func):
-            result = self._run_async_function(fetch_data_func, existing_table)
-        else:
-            result = fetch_data_func(existing_table)
+        # Execute the function. A Skip raised by the resource is cached like
+        # a result — the single-fetch-per-build guarantee must hold even when
+        # fetch_data declares a skip (e.g. the schema-check sample fetch and
+        # the insert fetch must not each invoke fetch_data).
+        try:
+            if inspect.iscoroutinefunction(fetch_data_func):
+                result = self._run_async_function(fetch_data_func, existing_table)
+            else:
+                result = fetch_data_func(existing_table)
+        except Skip as skip:
+            if cache_key:
+                self._fetch_cache[cache_key] = skip
+            raise
 
         # Cache the result if caching is active.
         if cache_key:
@@ -97,13 +120,21 @@ class AsyncExecutor:
             else None
         )
         if cache_key and cache_key in self._fetch_cache:
-            return self._fetch_cache[cache_key]
+            cached = self._fetch_cache[cache_key]
+            if isinstance(cached, Skip):
+                raise cached
+            return cached
 
-        if inspect.iscoroutinefunction(fetch_data_func):
-            result = await fetch_data_func(existing_table)
-        else:
-            loop = asyncio.get_running_loop()
-            result = await loop.run_in_executor(None, fetch_data_func, existing_table)
+        try:
+            if inspect.iscoroutinefunction(fetch_data_func):
+                result = await fetch_data_func(existing_table)
+            else:
+                loop = asyncio.get_running_loop()
+                result = await loop.run_in_executor(None, fetch_data_func, existing_table)
+        except Skip as skip:
+            if cache_key:
+                self._fetch_cache[cache_key] = skip
+            raise
 
         if cache_key:
             self._fetch_cache[cache_key] = result
@@ -113,22 +144,24 @@ class AsyncExecutor:
     def _generate_cache_key(self, resource_name: str, existing_table: Optional[Table]) -> str:
         """Generate cache key for fetch_data results.
 
+        The key is the resource name alone — stable for the duration of a
+        build. Keying on live table state (e.g. row count) would let an
+        intermediate step that changes the table — such as a user-supplied
+        migrate_schema() deleting rows between the schema-check fetch and
+        the insert fetch — miss the cache and run fetch_data a second time
+        in the same build, double-spending side effects (API budgets,
+        checkpoints). The cache is cleared between builds by
+        :meth:`clear_fetch_cache`.
+
         Args:
             resource_name: Name of the resource
-            existing_table: sqlite-utils Table object or None
+            existing_table: sqlite-utils Table object or None (unused; kept
+                for signature stability)
 
         Returns:
-            Cache key string combining resource name and table state
+            Cache key string
         """
-        if existing_table is None:
-            return f"{resource_name}_no_table"
-
-        try:
-            table_count = existing_table.count
-            return f"{resource_name}_table_{table_count}"
-        except Exception:
-            # If we can't get count, use basic key
-            return f"{resource_name}_table_exists"
+        return resource_name
 
     def call_fetch_fragments_data(
         self,
