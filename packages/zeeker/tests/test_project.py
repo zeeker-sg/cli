@@ -729,6 +729,7 @@ class TestMetaTableUtilities:
         assert "Schema conflict detected" in error_msg
         assert "Added columns: age, email" in error_msg
         assert "migrate_schema() function" in error_msg
+        assert "--force-schema-reset" in error_msg
 
 
 class TestZeekerProjectToDatasette:
@@ -777,4 +778,3 @@ class TestZeekerProjectToDatasette:
         assert "license_url" not in table
         assert "source" not in table
         assert "source_url" not in table
-        assert "--force-schema-reset" in error_msg
