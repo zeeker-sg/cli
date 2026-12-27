@@ -14,8 +14,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-openai = ["openai>=3.63.0"]
-all = ["openai>=3.63.0"]
+openai = ["openai>=3.76.1"]
+all = ["openai>=3.76.1"]
 
 [project.urls]
 Homepage = "https://github.com/zeeker-sg/cli"
